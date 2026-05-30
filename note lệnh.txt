@@ -1,0 +1,244 @@
+# DumpMe Lab quick commands
+
+# Chạy dashboard forensic đầy đủ
+python .\tool\forensic_analyzer.py .\ram_dump\MemoryDump.mem
+
+# Quét chuỗi nhanh trong memory dump khi cần pivot IOC
+winget install BurntSushi.ripgrep.MSVC
+& "$env:LOCALAPPDATA\Microsoft\WinGet\Links\rg.exe" -a "77.91.124.20" "E:\forensic-tools-master\ram_dump\MemoryDump.mem"
+rg -a "77.91.124.20" "E:\forensic-tools-master\ram_dump\MemoryDump.mem"
+
+# Khi cần truy nhanh theo process / user / thời gian
+python .\tool\forensic_analyzer.py .\ram_dump\192-Reveal.dmp
+
+# Volatility helpers for DumpMe-style questions
+py -3 "E:\forensic-tools-master\volatility3-stable\vol.py" -f "E:\forensic-tools-master\ram_dump\MemoryDump.mem" windows.cmdline
+py -3 "E:\forensic-tools-master\volatility3-stable\vol.py" -f "E:\forensic-tools-master\ram_dump\MemoryDump.mem" windows.vadinfo
+py -3 "E:\forensic-tools-master\volatility3-stable\vol.py" -f "E:\forensic-tools-master\ram_dump\MemoryDump.mem" windows.filescan
+py -3 "E:\forensic-tools-master\volatility3-stable\vol.py" -f "E:\forensic-tools-master\ram_dump\MemoryDump.mem" windows.consoles
+
+# Bỏ qua các câu hỏi hash file theo yêu cầu
+
+
+Liệt kê tất cả minh chứng các đoạn code quyết định đánh cờ tại tất cả module + lệnh vol nó chạy
+11:22 PM
+
+
+Tôi đã hệ thống hóa toàn bộ minh chứng kỹ thuật (gồm các lệnh Volatility 3 CLI chạy ngầm và đoạn code Python ra quyết định đánh cờ) của cả 4 Module.
+
+Tài liệu chi tiết đã được lưu tại tệp tin 
+code_evidence.md
+. Dưới đây là nội dung chi tiết để bạn sử dụng:
+
+🖥️ MODULE 1: THÔNG TIN HỆ THỐNG (SYSTEM INFO)
+Lệnh Volatility chạy ngầm:
+bash
+
+
+python vol.py -f <ram_dump> -r json windows.info
+Mô tả: Trích xuất thông tin cấu hình và thời gian hệ thống làm baseline, không thực hiện đánh cờ cảnh báo.
+🌿 MODULE 2: BẢN ĐỒ TIẾN TRÌNH (PROCESS MAP)
+Các lệnh Volatility chạy ngầm:
+
+bash
+python vol.py -f <ram_dump> -r json windows.pstree
+python vol.py -f <ram_dump> -r json windows.psscan
+python vol.py -f <ram_dump> -r json windows.getsids
+python vol.py -f <ram_dump> -r json windows.malware.malfind [--pid <PIDs>]
+Minh chứng Code Python quyết định đánh cờ:
+
+🔴 Cờ Đỏ (Tàng hình - Hidden): Có trong psscan nhưng ẩn khỏi pstree (không có trong pstree_pids).
+
+python
+if node_pid not in pstree_pids:
+    if extime:
+        flags.append(("⚪", "Tiến trình đã Exit — còn dấu vết trong psscan", "exited"))
+    else:
+        flags.append(("🔴", "Tàng hình — có trong psscan nhưng bị ẩn khỏi pslist", "hidden"))
+
+🟠 Cờ Cam (Mồ côi dị thường - Orphaned): Cha PPID không tồn tại hoặc đã exited (cha là Ghost Node).
+
+python
+if is_orphan:
+            if name in ORPHAN_WHITELIST:
+                valid_paths, target_session = ORPHAN_WHITELIST[name]
+                if best_path not in valid_paths or (
+                    target_session is not None and session_id != target_session
+                ):
+                    suspects.add(pid)
+            else:
+                suspects.add(pid)
+
+
+🟡 Cờ Vàng (Trùng tên khác Path - Duplicate): Phát hiện trùng tên nhưng khác đường dẫn nạp, ghi nhận các PID trùng đối thủ.
+
+python
+# Trích đoạn logic từ build_duplicate_index
+ def build_duplicate_index(flat_processes):
+    name_groups = defaultdict(list)
+    for pid, rec in flat_processes.items():
+        name = str(rec.get("ImageFileName", "")).lower()
+        path = get_best_path(rec)
+        name_groups[name].append((pid, path))
+    flagged = set()
+    for name, members in name_groups.items():
+        paths = {p for _, p in members if p}
+        if len(paths) > 1:
+            for pid, _ in members:
+                flagged.add(pid)
+    return flagged
+
+python
+# Trích đoạn đánh cờ trong build_process_tree
+if node_pid in duplicate_flagged:
+            flags.append(
+                (
+                    "🟡",
+                    "Trùng tên với tiến trình khác nhưng path khác nhau — có thể giả mạo tên hệ thống",
+                    "",
+                )
+            )
+
+🔵 Cờ Xanh (Path đáng ngờ): Đường dẫn nằm ngoài whitelist an toàn và khớp với từ khóa (Temp, AppData...).
+
+python
+
+ def is_suspicious_path(path):
+    if not path:
+        return False
+    p = path.lower()
+    # Nếu bắt đầu bằng safe prefix → bỏ qua keyword check
+    for safe in SAFE_PATH_PREFIXES:
+        if p.startswith(safe):
+            return False
+    for kw in SUSPICIOUS_PATH_KEYWORDS:
+        if kw in p:
+            return True
+    return False
+
+🟣 Cờ Tím (Bất thường VAD - Malfind): Có vùng nhớ RWX ẩn danh.
+
+python
+
+
+        if node_pid in malfind_map:
+            flags.append(
+                (
+                    "🟣",
+                    f"Vùng nhớ RWX anonymous — {len(malfind_map[node_pid])} vùng bị malfind đánh dấu",
+                    "",
+                )
+            )
+
+🌐 MODULE 3: KẾT NỐI MẠNG (NETWORK MAP)
+Lệnh Volatility chạy ngầm:
+
+bash
+
+
+python vol.py -f <ram_dump> -r json windows.netscan
+Minh chứng Code Python quyết định phân loại cảnh báo:
+
+🔴 Cảnh báo Cao (High Alert): Thuộc tiến trình bị cờ đỏ/cam hoặc kết nối ra ngoài cổng dịch vụ không thông dụng.
+
+python
+
+
+high = []
+if pid in flagged_pids:
+    high.append("flagged_process")
+if is_public_ip(foreign_addr) and foreign_port and foreign_port not in COMMON_FOREIGN_PORTS:
+    high.append("unusual_foreign_port")
+if high:
+    return "high", high
+🟡 Cảnh báo Trung bình (Medium Alert): Kết nối ra IP Public hoặc trạng thái TCP đặc biệt.
+
+python
+
+med = []
+if is_public_ip(foreign_addr):
+    med.append("public_ip")
+if state in {"FIN_WAIT2", "TIME_WAIT", "CLOSE_WAIT", "SYN_SENT"}:
+    med.append(f"state_{state.lower()}")
+return "medium", med
+
+
+
+📚 MODULE 4: GIÁM SÁT THƯ VIỆN DLL (DLL LIST)
+Lệnh Volatility chạy ngầm:
+
+bash
+
+
+python vol.py -f <ram_dump> -r json windows.dlllist
+Minh chứng Code Python quyết định đánh cờ DLL:
+
+🔴 Cờ Đỏ (Bất thường cấu trúc): Gồm PEB Unlinked (trống tên/path trong PEB) và đuôi mở rộng lạ.
+
+python
+
+
+if not dll_name or not dll_path or str(dll_name).lower() == "null":
+    anomaly_details.append("• Tên/Đường dẫn trống (PEB Unlinked)")
+    category_red = True
+🟠 Cờ Cam (DLL Hijacking / Side-loading): DLL hệ thống nạp ngoài các folder hệ thống, nạp từ thư mục hiện hành của exe, hoặc nạp từ thư mục tạm.
+
+python
+
+
+# 1. DLL Hijack Check (Lệch đường dẫn hệ thống)
+if is_system_dll and not is_system_path:
+    anomaly_details.append("• DLL giả mạo hệ thống (Hijacking)")
+    category_orange = True
+    
+# 2. Same-Directory Side-loading check (Nạp cùng thư mục với exe)
+if dll_dir == exe_dir and is_system_dll and not is_system_path:
+    anomaly_details.append("• DLL giả mạo hệ thống (Hijacking - Same Directory)")
+    category_orange = True
+🔴 Phát hiện tiến trình ẩn nạp DLL (Stealth Process): Có trong danh sách DLL nạp nhưng biến mất hoàn toàn khỏi danh sách tiến trình.
+
+python
+
+
+if pid not in process_metadata and pid not in {"0", "4", ""}:
+    parent_flags.append([
+        "🔴",
+        "Tiến trình tàng hình — có trong dlllist nhưng ẩn khỏi pstree/psscan",
+        "hidden_process"
+    ])
+
+
+
+
+📚 PHẦN 4: THAO TÚNG THƯ VIỆN DLL (DLL HIJACKING & ANOMALIES)
+Lệnh Volatility 3 chạy ngầm: 
+python vol.py -f <ram_dump> -r json windows.dlllist
+Một tiến trình (EXE) muốn hoạt động được trên Windows bắt buộc phải nạp các thư viện liên kết động (DLL). Hacker thường không rầm rộ tạo ra tiến trình mới mà sẽ tìm cách "ký sinh", tiêm mã độc hoặc đánh tráo các file DLL này để chạy mã độc dưới danh nghĩa một phần mềm hợp pháp. Tool của nhóm đã xây dựng 3 quy luật vàng để bóc trần thủ đoạn này: 
+#1. Quy luật Bất thường Cấu trúc — PEB Unlinking 
+if not dll_name or not dll_path or str(dll_name).lower() == "null": 
+anomaly_details.append("• Tên/Đường dẫn trống (PEB Unlinked)") 
+category_red = True 
+
+Windows quản lý các DLL được nạp thông qua một cấu trúc gọi là PEB (Process Environment Block). Các dòng mã độc cao cấp (Rootkit/Trojan) sau khi được nạp vào bộ nhớ RAM sẽ tự động "Unlink" — tức là xóa tên và đường dẫn của chính nó ra khỏi danh sách PEB nhằm ẩn mình trước các công cụ kiểm tra thông thường. Tool của chúng em thực hiện cơ chế rà soát sâu, nếu phát hiện vùng nhớ nạp thư viện nhưng trường dữ liệu tên hoặc đường dẫn bị trả về giá trị trống (Null), tool sẽ lập tức cắm Cờ Đỏ 🔴. 
+
+#2. Quy luật Đánh tráo Thư viện — DLL Hijacking 
+if is_system_dll and not is_system_path: 
+anomaly_details.append("• DLL giả mạo hệ thống (Hijacking)") 
+category_orange = True 
+
+Tool tự động xây dựng một danh sách các DLL hệ thống cốt lõi (CORE_SYSTEM_DLLS như ntdll.dll, kernel32.dll...). Những file này về nguyên tắc bắt buộc phải được nạp từ các thư mục hệ thống an toàn như System32 hoặc SysWOW64. Nếu phát hiện một DLL mang tên hệ thống chuẩn nhưng đường dẫn nạp lại nằm ở một thư mục bất kỳ bên ngoài (ví dụ thư mục mạng WebDAV hay thư mục Temp), tool sẽ đánh Cờ Cam 🟠 vì đây là dấu hiệu của kỹ thuật DLL Hijacking (Hacker đặt file DLL giả trùng tên để ép hệ thống nạp nhầm). 
+
+#3. Quy luật Nạp lậu Thư mục Hiện hành — Same-Directory Side-loading 
+if dll_dir == exe_dir and is_system_dll and not is_system_path:
+anomaly_details.append("• DLL giả mạo hệ thống (Hijacking - Same Directory)")
+category_orange = True 
+
+Khi một phần mềm khởi chạy, Windows có cơ chế tìm kiếm DLL ưu tiên: Nó sẽ tìm ở thư mục chứa chính file EXE đó trước, rồi mới tìm đến thư mục System32. Lợi dụng lỗ hổng này, hacker thường ném một file DLL mã độc trùng tên hệ thống vào nằm chung thư mục với một file EXE hợp pháp (kỹ thuật DLL Side-loading). Code của tool tự động trích xuất thư mục của EXE (exe_dir) và đối chiếu với thư mục của DLL (dll_dir). Nếu trùng nhau và file DLL đó là lậu, tool sẽ lập tức "bắt sống" và cắm Cờ Cam 🟠.
+
+
+#4. Quy luật Tiến trình Ẩn nạp DLL (Stealth Process)  
+if pid not in process_metadata and pid not in {"0", "4", ""}: 
+parent_flags.append(["🔴", "Tiến trình tàng hình — có trong dlllist nhưng ẩn khỏi pstree/psscan", "hidden_process"]) 
+
+Đây là bộ lọc chéo cực kỳ thông minh của tool. Tool lấy toàn bộ danh sách PID đang nạp DLL đối chiếu ngược lại với danh sách tiến trình tìm thấy ở Module 2. Nếu một PID đang âm thầm nạp và sử dụng các thư viện DLL nhưng lại hoàn toàn biến mất, không để lại bất kỳ dấu vết nào trong cây tiến trình pstree hay psscan, chứng tỏ tiến trình đó đã sử dụng các kỹ thuật ẩn mình cực sâu ở cấp độ Kernel. Tool sẽ kích hoạt cảnh báo Cờ Đỏ 🔴 ở mức độ nghiêm trọng nhất. 
+
